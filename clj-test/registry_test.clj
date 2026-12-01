@@ -70,6 +70,26 @@
          (try (jc/connection {:vendor "fakedb" :fail-connect :raw}) :no
               (catch java.sql.SQLException _ :sql)
               (catch clojure.lang.ExceptionInfo _ :ex-info)))
+  (check "registry: without :set-isolation! the level is only recorded" 8
+         (with-open [c (jc/connection "fakedb://x")]
+           (let [sc (jdbc.proto/connection c)]
+             (.setTransactionIsolation sc 8)
+             (.getTransactionIsolation sc))))
+  (let [calls (atom [])]
+    (shim/register-driver! :fakeiso (assoc (fake-driver)
+                                           :uri-prefixes ["fakeiso:"]
+                                           :vendor-names #{"fakeiso"}
+                                           :set-isolation! (fn [_ l in-tx?] (swap! calls conj [l in-tx?]) nil)
+                                           :get-isolation (fn [_] 1)))
+    (with-open [c (jc/connection "fakeiso://x")]
+      (let [sc (jdbc.proto/connection c)]
+        (.setTransactionIsolation sc 8)
+        (.setAutoCommit sc false)
+        (.setTransactionIsolation sc 2)
+        (check "registry: :set-isolation! gets the level and whether a transaction is open"
+               [[8 false] [2 true]] @calls)
+        (check "registry: :get-isolation answers getTransactionIsolation" 1
+               (.getTransactionIsolation sc)))))
   (check "registry: class names are findable" true (some? (Class/forName "test.FakeDriver")))
   (check "registry: unknown vendor still refused" true
          (try (jc/connection {:vendor "nosuchdb"}) :no

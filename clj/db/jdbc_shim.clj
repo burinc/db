@@ -97,7 +97,9 @@
 
   Required keys: :uri-prefixes :vendor-names :connect :close :query-raw :update
   :execute-any :execute-batch :max-params :product-name :isolation :returning?.
-  Optional keys: :class-names :read-only? :set-read-only! :set-schema!."
+  Optional keys: :class-names :read-only? :set-read-only! :set-schema!
+  :set-isolation! :get-isolation. Without :set-isolation! the level a caller
+  sets is only recorded; without :get-isolation it is what's reported."
   [vendor-kw m]
   (let [missing (vec (remove #(contains? m %) required-driver-keys))]
     (when (seq missing)
@@ -590,8 +592,17 @@
                    (tput! self :readonly (boolean v))
                    nil)
    "isReadOnly"  (fn [self] (tget self :readonly))
-   "setTransactionIsolation" (fn [self v] (tput! self :isolation v) nil)
-   "getTransactionIsolation" (fn [self] (tget self :isolation))
+   ;; the hook is told whether the shim has a transaction open, since BEGIN
+   ;; goes out on setAutoCommit false, before clojure.jdbc sets the level
+   "setTransactionIsolation" (fn [self v]
+                               (when-let [f (:set-isolation! (driver-of self))]
+                                 (sql-try (f (handle self) v (not (tget self :autocommit)))))
+                               (tput! self :isolation v)
+                               nil)
+   "getTransactionIsolation" (fn [self]
+                               (if-let [f (:get-isolation (driver-of self))]
+                                 (sql-try (f (handle self)))
+                                 (tget self :isolation)))
    "setSchema" (fn [self s]
                  (when-let [f (and s (:set-schema! (driver-of self)))]
                    (sql-try (f (handle self) s)))
@@ -748,6 +759,9 @@
       (if (str/starts-with? n "//") (subs n 2) n))))
 
 ;; --- the built-in drivers ----------------------------------------------------
+(def ^:private pg-levels
+  {1 "READ UNCOMMITTED" 2 "READ COMMITTED" 4 "REPEATABLE READ" 8 "SERIALIZABLE"})
+
 (register-driver!
  :sqlite
  {:uri-prefixes  ["sqlite:"]
@@ -777,7 +791,15 @@
                       ;; stale after DDL (it reports the last DML statement)
                       :count (if (seq labels) 0 (- (sqlite/total-changes h) before))}))
   :execute-batch (fn [h sql groups] (sqlite/execute-batch h sql groups))
-  :max-params    (fn [h] (sqlite/max-params h))})
+  :max-params    (fn [h] (sqlite/max-params h))
+  ;; sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver
+  ;; it runs READ COMMITTED and REPEATABLE READ as SERIALIZABLE, which JDBC allows
+  :set-isolation! (fn [h level _]
+                    (case level
+                      (2 4 8) (sqlite/query-raw h "PRAGMA read_uncommitted = false" [])
+                      1       (sqlite/query-raw h "PRAGMA read_uncommitted = true" [])
+                      (sql-error (str "Unsupported transaction isolation level: " level)))
+                    nil)})
 
 (register-driver!
  :postgresql
@@ -796,7 +818,21 @@
   :execute-any   (fn [h sql params] (pg/execute-any h sql params))
   :execute-batch (fn [h sql groups] (pg/execute-batch h sql groups))
   :max-params    (fn [h] (pg/max-params h))
-  :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)})
+  :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)
+  ;; SET TRANSACTION covers a transaction the shim already opened (and fails, as
+  ;; pgjdbc does, once it has run a query); the session form carries the level
+  ;; to later transactions
+  :set-isolation! (fn [h level in-tx?]
+                    (if-let [l (pg-levels level)]
+                      (do (when in-tx? (pg/exec h (str "SET TRANSACTION ISOLATION LEVEL " l) []))
+                          (pg/exec h (str "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " l) []))
+                      (sql-error (str "Unsupported transaction isolation level: " level)))
+                    nil)
+  ;; asked, like pgjdbc, so a server-configured default reads back correctly
+  :get-isolation (fn [h]
+                   (let [l (-> (pg/all-raw h "SHOW transaction_isolation" []) :rows ffirst
+                               str/upper-case)]
+                     (some (fn [[n s]] (when (= s l) n)) pg-levels)))})
 
 (defn- open-connection [[kw m] spec]
   (make-connection kw m (sql-try ((:connect m) spec))))
